@@ -53,7 +53,7 @@ All numbers below are measured directly on real hardware (not extrapolated).
 ## Installation
 
 ```bash
-git clone https://github.com/<your-org>/YARIMASUNE.git
+git clone https://github.com/iiinno/YARIMASUNE.git
 cd YARIMASUNE
 pip install -e ".[gpu]"
 ```

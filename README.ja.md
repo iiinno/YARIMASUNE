@@ -52,7 +52,7 @@
 ## インストールと使い方
 
 ```bash
-git clone https://github.com/<your-org>/YARIMASUNE.git
+git clone https://github.com/iiinno/YARIMASUNE.git
 cd YARIMASUNE
 pip install -e ".[gpu]"
 
