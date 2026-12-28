@@ -25,48 +25,30 @@ import torch
 from torch.nn import functional as F
 
 from . import base as se
+from .calibrate import compute_nonuniform_keep as compute_nonuniform_keep
 
 SLOTS = 32  # rows of a batch: takes, or a take and its twin
 SMALL_BATCH = 8  # up to here a CUDA graph over rows that have ended is faster than a smaller batch without one
 IDLE = [0.5] * 10, torch.full((10,), -1), torch.zeros(10, dtype=torch.bool)  # draws and controls of a row nobody reads
 
 
-def compute_nonuniform_keep(
-    calib_mass: np.ndarray,
-    avg_k: int,
-    min_k: int = 16,
-    max_k: int | None = None,
-) -> list[np.ndarray]:
-    """Allocate per-layer expert counts with mean ``avg_k`` by maximizing total normalized router mass.
-
-    Returns a list of sorted int64 index arrays, one per MoE layer.
-    """
-    n_layers, n_experts = calib_mass.shape
-    if max_k is None:
-        max_k = n_experts
-    if not (min_k <= avg_k <= max_k <= n_experts):
-        raise ValueError(f"invalid bounds: min_k={min_k}, avg_k={avg_k}, max_k={max_k}, n_experts={n_experts}")
-
-    c_norm = calib_mass.astype(np.float64)
-    c_norm = c_norm / np.maximum(c_norm.sum(axis=1, keepdims=True), 1e-12)
-    order = np.argsort(-c_norm, axis=1)
-
-    keep = np.zeros((n_layers, n_experts), dtype=bool)
-    for l in range(n_layers):
-        keep[l, order[l, :min_k]] = True
-
-    total_budget = int(round(avg_k * n_layers))
-    remaining = total_budget - n_layers * min_k
-    if remaining > 0:
-        eligible = ~keep
-        if max_k < n_experts:
-            for l in range(n_layers):
-                eligible[l, order[l, max_k:]] = False
-        scores = np.where(eligible, c_norm, -1.0).ravel()
-        top_idx = np.argpartition(-scores, remaining - 1)[:remaining]
-        keep.ravel()[top_idx] = True
-
-    return [np.flatnonzero(keep[l]).astype(np.int64) for l in range(n_layers)]
+def build_mix_lists(
+    runs: list[_Run],
+    n_rows: int,
+    books: int,
+    base_temp: float,
+) -> tuple[list[int], list[list[float]], list[list[float]]]:
+    """Build per-row owner indices, per-codebook CFG weights, and per-codebook temperature scales."""
+    owner = list(range(n_rows))
+    weight = [[0.0] * books for _ in range(n_rows)]
+    temp_scale = [[1.0] * books for _ in range(n_rows)]
+    for run in runs:
+        for row, (_, share) in zip(run.rows, run.streams):
+            owner[row] = run.rows[0]
+            weight[row] = list(share) if isinstance(share, (tuple, list)) else [float(share)] * books
+        if run.cb_temp is not None:
+            temp_scale[run.rows[0]] = [base_temp / float(t) for t in run.cb_temp]
+    return owner, weight, temp_scale
 
 
 def slice_moe_layer_tensors(
@@ -161,8 +143,6 @@ class YarimasuneBackbone(se.Backbone):
         experts: Callable,
         precision: str = "nvfp4",
         keep_indices: list[np.ndarray] | None = None,
-        hybrid_resident_indices: list[np.ndarray] | None = None,
-        peer_indices: list[np.ndarray] | None = None,
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ):
@@ -175,14 +155,9 @@ class YarimasuneBackbone(se.Backbone):
         self.moe_layers = [l for l in range(cfg.n_layers) if cfg.is_moe(l)]
         self.n_blocks = sum(1 for l in range(cfg.n_layers) if cfg.starts_block(l))
         self.keep_indices = keep_indices
-        self.hybrid_pool = None
 
-        if keep_indices is not None and hybrid_resident_indices is not None:
-            raise ValueError("specify either keep_indices (pruned) or hybrid_resident_indices (lossless 256), not both")
         if keep_indices is not None and len(keep_indices) != len(self.moe_layers):
             raise ValueError(f"keep_indices has {len(keep_indices)} layers, expected {len(self.moe_layers)}")
-        if hybrid_resident_indices is not None and len(hybrid_resident_indices) != len(self.moe_layers):
-            raise ValueError(f"hybrid_resident_indices has {len(hybrid_resident_indices)} layers, expected {len(self.moe_layers)}")
 
         dense_path = artifact / "lm_dense.safetensors"
         experts_path = artifact / f"lm_experts_{precision}.safetensors"
@@ -207,33 +182,10 @@ class YarimasuneBackbone(se.Backbone):
             self.out_norm = f_dense.get_tensor("out_norm").to(device=device, dtype=dtype)
             self.rope = reference.rope_table(cfg.head_dim, cfg.max_seqlen, cfg.rope_theta, device=device)
 
-            expert_suffixes = (
-                "w13", "w2", "w13.packed", "w13.block_scale", "w13.global_scale",
-                "w2.packed", "w2.block_scale", "w2.global_scale", "w13.q", "w13.s", "w2.q", "w2.s",
-            )
             self.layers = []
             for l in range(cfg.n_layers):
-                if cfg.is_moe(l) and hybrid_resident_indices is not None:
-                    # Keep dense/router tensors on GPU; expert tensors will be managed by HybridExpertPool
-                    w_cpu = reference._layer_weights(get_cpu, proxy, cfg, l, "cpu", dtype)
-                    w_dense = {k: v.to(device) for k, v in w_cpu.items() if k not in expert_suffixes}
-                    self.layers.append(w_dense)
-                else:
-                    keep = keep_indices[l - self.moe_layers[0]] if cfg.is_moe(l) and keep_indices is not None else None
-                    self.layers.append({k: v.to(device) for k, v in read_layer(get_cpu, proxy, cfg, l, keep, dtype).items()})
-
-            if hybrid_resident_indices is not None:
-                import yarimasune_streaming as ys
-
-                def _iter_cpu_experts():
-                    for l in self.moe_layers:
-                        w_cpu = reference._layer_weights(get_cpu, proxy, cfg, l, "cpu", dtype)
-                        yield {k: v for k, v in w_cpu.items() if k in expert_suffixes}
-
-                self.hybrid_pool = ys.HybridExpertPool(
-                    _iter_cpu_experts(), hybrid_resident_indices, experts, device=device, peer_indices=peer_indices
-                )
-                self.experts = ys.backbone_experts(self.hybrid_pool, [self.layers[l] for l in self.moe_layers])
+                keep = keep_indices[l - self.moe_layers[0]] if cfg.is_moe(l) and keep_indices is not None else None
+                self.layers.append({k: v.to(device) for k, v in read_layer(get_cpu, proxy, cfg, l, keep, dtype).items()})
 
         gc.collect()
         if str(device).startswith("cuda") and torch.cuda.is_available():
@@ -265,7 +217,7 @@ class YarimasuneBackbone(se.Backbone):
         x = ref._rms(self._embed(tokens), cfg.norm_eps)
         bank.reset()
         for l, w in enumerate(self.layers):
-            u = ref._rms(bank.mix(x, self.queries[2 * l]), cfg.norm_eps, w["attn_norm"])
+            u = bank.mix_normed(x, self.queries[2 * l], w["attn_norm"])
             if cfg.is_gdn(l):
                 state, tail = cache.gdn[l]
                 a = yk.gdn_step(u, w, state, tail)
@@ -276,9 +228,9 @@ class YarimasuneBackbone(se.Backbone):
                 h = a
             else:
                 h = x + a
-            u = ref._rms(bank.mix(h, self.queries[2 * l + 1]), cfg.norm_eps, w["ffn_norm"])
+            u = bank.mix_normed(h, self.queries[2 * l + 1], w["ffn_norm"])
             x = h + (self._moe(u, w, l) if cfg.is_moe(l) else ref.dense_ffn(u, w["ffn_in"], w["ffn_out"]))
-        return ref._rms(bank.mix(x, self.queries[2 * cfg.n_layers]), cfg.norm_eps, self.out_norm)
+        return bank.mix_normed(x, self.queries[2 * cfg.n_layers], self.out_norm)
 
 
 class StepGraph:
@@ -351,8 +303,6 @@ class YarimasuneEngine(se.SmallEngine):
         artifact: str | Path,
         precision: str = "nvfp4",
         keep_indices: list[np.ndarray] | None = None,
-        hybrid_resident_indices: list[np.ndarray] | None = None,
-        peer_indices: list[np.ndarray] | None = None,
         device: str = "cuda",
         grouped: bool | None = None,
     ) -> "YarimasuneEngine":
@@ -366,8 +316,7 @@ class YarimasuneEngine(se.SmallEngine):
         experts = yk.default_experts(device=device, grouped=grouped)
         backbone = YarimasuneBackbone(
             cfg, artifact, experts, precision=precision,
-            keep_indices=keep_indices, hybrid_resident_indices=hybrid_resident_indices,
-            peer_indices=peer_indices, device=device,
+            keep_indices=keep_indices, device=device,
         )
         tok = SuperBPE.load(artifact / "tokenizer.json")
         return cls(artifact, backbone, tok, device=device)
@@ -453,7 +402,7 @@ class YarimasuneEngine(se.SmallEngine):
         return [done[i] for i in range(len(takes))]
 
     def _can_graph(self) -> bool:
-        return str(self.lm.device).startswith("cuda") and self.lm.hybrid_pool is None
+        return str(self.lm.device).startswith("cuda")
 
     def _prepare(self, takes: list[se.Take], left: list[int], park: bool) -> tuple[list[_Run], dict[tuple, tuple]]:
         """The takes ``left`` to make, and the hidden row and cache after every distinct prompt of theirs."""
@@ -499,7 +448,7 @@ class YarimasuneEngine(se.SmallEngine):
         room = max(int(states[key][1].length[0]) + run.program.max_rows + 2 for run in runs for key, _ in run.streams)
         cache = blank_cache(next(iter(states.values()))[1], rows, room)
         hidden = torch.zeros(rows, lm.cfg.dim, device=device, dtype=lm.dtype)
-        bank = yk.AttnResBank(lm.n_blocks, rows, lm.cfg.dim, lm.cfg.norm_eps, device=device, dtype=lm.dtype)
+        bank = yk.make_attnres_bank(lm.n_blocks, rows, lm.cfg.dim, lm.cfg.norm_eps, device=device, dtype=lm.dtype)
         sp = sampling or AUDIO_DEFAULT
         sampler = yk.GpuSamplerState(rows, sp, device=device, codebooks=lm.cfg.n_codebooks)
         base_temp = float(sp.temperature)
@@ -522,17 +471,7 @@ class YarimasuneEngine(se.SmallEngine):
                 del states[key]
 
         def mixing():
-            """The row that samples for each row, each row's per-codebook weight, and per-codebook temperature scale."""
-            n = len(cache.length)
-            owner = list(range(n))
-            weight = [[0.0] * books for _ in range(n)]
-            temp_scale = [[1.0] * books for _ in range(n)]
-            for run in running:
-                for row, (_, share) in zip(run.rows, run.streams):
-                    owner[row] = run.rows[0]
-                    weight[row] = list(share) if isinstance(share, (tuple, list)) else [float(share)] * books
-                if run.cb_temp is not None:
-                    temp_scale[run.rows[0]] = [base_temp / float(t) for t in run.cb_temp]
+            owner, weight, temp_scale = build_mix_lists(running, len(cache.length), books, base_temp)
             return (
                 torch.tensor(owner, device=device),
                 torch.tensor(weight, device=device, dtype=torch.float32),
@@ -599,20 +538,29 @@ class YarimasuneEngine(se.SmallEngine):
                 fill()
                 owner, weight, temp_scale = mixing()
 
-    def decode(self, codes: torch.Tensor) -> torch.Tensor:
+    def _ensure_decoder(self) -> None:
         if self.decoder is None:
             from zonos3.codec.codec import Decoder
 
             if str(self.device).startswith("cuda"):
                 torch.cuda.empty_cache()
             self.decoder = Decoder.load(self.artifact, self.device)
+
+    def decode(self, codes: torch.Tensor) -> torch.Tensor:
+        self._ensure_decoder()
         return super().decode(codes)
 
     def decode_many(self, codes_list: list[torch.Tensor], release_decoder: bool = False) -> list[torch.Tensor]:
-        """Waveforms of takes. The decoder stays on the GPU for the next call; ``release_decoder`` gives its 1.93 GiB back,
-        for a model or a batch that needs them."""
+        """Waveforms of takes decoded in batched trunk slices. The decoder stays on the GPU for the next call;
+        ``release_decoder`` gives its 1.93 GiB back for a model or a batch that needs them."""
         try:
-            return [self.decode(codes) if len(codes) else torch.zeros(2940) for codes in codes_list]
+            spoken = [codes for codes in codes_list if len(codes)]
+            if spoken:
+                self._ensure_decoder()
+                waves = iter(se.decode_together(self.decoder, spoken))
+            else:
+                waves = iter(())
+            return [next(waves) if len(codes) else torch.zeros(2940) for codes in codes_list]
         finally:
             if release_decoder:
                 self._free("decoder")

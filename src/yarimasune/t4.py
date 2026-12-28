@@ -29,6 +29,7 @@ import torch
 from torch.nn import functional as F
 
 from . import base as se
+from .base import DECODE_FRAMES as DECODE_FRAMES, decode_together as decode_together
 from . import engine as ye
 from . import kernels as yk
 
@@ -39,7 +40,6 @@ TABLES = *EMBEDDINGS, "head.audio", "queries", "out_norm"
 DENSE = "attn_norm", "ffn_norm", "gdn_in", "attn_in", "wo", "ffn_in", "ffn_out", "latent_up"  # in the dtype of the model
 
 
-DECODE_FRAMES = 512  # frames of a run of the decoder's trunk, with the padding: about 8 takes; 16 are slower than 4
 # dB between a take decoded with the trunk in bf16 and in fp16, below which fp16 is not used. It finds a trunk that fp16
 # cannot hold, no more: a higher limit would blame fp16 for the error of bf16. Of 32 takes, bf16 was 34 dB from fp32 in the
 # median and 21 at worst, fp16 53 and 39.
@@ -154,8 +154,7 @@ class Half(ye.YarimasuneBackbone):
         return w
 
     def new_bank(self, rows: int) -> yk.AttnResBank:
-        kind = yk.FusedAttnResBank if torch.device(self.device).type == "cuda" else yk.AttnResBank
-        return kind(self.blocks, rows, self.cfg.dim, self.eps, self.device, self.dtype)
+        return yk.make_attnres_bank(self.blocks, rows, self.cfg.dim, self.eps, self.device, self.dtype)
 
     # What goes into the residual, divided before it is rounded.
     def _qkv(self, x, w, positions):
@@ -236,8 +235,6 @@ def divisor(dtype: torch.dtype) -> int:
 
 class SplitBackbone:
     """What a ``SmallEngine`` needs of a backbone, out of two halves. ``layers`` is read once, a layer at a time."""
-
-    hybrid_pool = None
 
     def __init__(self, cfg, layers: Iterable[Mapping[str, torch.Tensor]], tables: Mapping[str, torch.Tensor],
                  experts: Callable = yk.block_experts, devices=DEVICES, dtype: torch.dtype = torch.float16,
@@ -419,16 +416,9 @@ class Lane:
         """Start sampling from ``hidden``; the codes arrive on the host by themselves."""
         rows, books = self.codes.shape
         inputs = [ye.IDLE] * rows
-        owner = list(range(rows))
-        weight = [[0.0] * books for _ in range(rows)]
-        temp_scale = [[1.0] * books for _ in range(rows)]
         for run in self.runs:
             inputs[run.rows[0]] = run.draws.next()[:10], *run.program.audio_controls()
-            for row, (_, share) in zip(run.rows, run.streams):
-                owner[row] = run.rows[0]
-                weight[row] = list(share) if isinstance(share, (tuple, list)) else [float(share)] * books
-            if run.cb_temp is not None:
-                temp_scale[run.rows[0]] = [self._base_temp / float(t) for t in run.cb_temp]
+        owner, weight, temp_scale = ye.build_mix_lists(self.runs, rows, books, self._base_temp)
         draws, force, allow = zip(*inputs)
         device = self.lm.halves[1].device
         with on(device):
@@ -472,26 +462,6 @@ def cast_trunk(model, dtype: torch.dtype) -> None:
     quantizers, the spectrum with its ``exp``, the inverse STFT and the resampler are in fp32 and stay there."""
     model.transformer_stages.to(dtype)
     model.head.blocks.to(dtype)
-
-
-@torch.inference_mode()
-def decode_together(decoder, codes: list[torch.Tensor], frames: int = DECODE_FRAMES) -> list[torch.Tensor]:
-    """Waveforms of takes [T, 10]. Takes of similar length, up to ``frames`` with their padding, share a run of the
-    decoder's trunk, which is causal: what is behind the end of a take changes nothing before it. The head looks a little
-    ahead, so it gets every take alone and without padding."""
-    batches: list[list[int]] = []
-    for i in sorted(range(len(codes)), key=lambda i: -len(codes[i])):
-        if not batches or (len(batches[-1]) + 1) * len(codes[batches[-1][0]]) > frames:
-            batches.append([])
-        batches[-1].append(i)
-    waves: list = [None] * len(codes)
-    for batch in batches:
-        padded = torch.nn.utils.rnn.pad_sequence([codes[i].long() for i in batch], batch_first=True)
-        hidden = decoder.model.decode_trunk(padded.transpose(1, 2).to(decoder.device))
-        width = hidden.shape[-1] // padded.shape[1]
-        for i, states in zip(batch, hidden):
-            waves[i] = (decoder.model.synthesize(states[None, :, :width * len(codes[i])]) * decoder.headroom_gain)[0].float().cpu()
-    return waves
 
 
 def sdr(reference: torch.Tensor, wave: torch.Tensor) -> float:

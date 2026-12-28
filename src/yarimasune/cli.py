@@ -86,8 +86,8 @@ def cmd_speak(args: argparse.Namespace) -> int:
     import torch
 
     from .base import NO_REFERENCE, Take, use_official_source
-    from .calibrate import load_router_mass
-    from .engine import YarimasuneEngine, compute_nonuniform_keep
+    from .calibrate import compute_nonuniform_keep, load_router_mass
+    from .engine import YarimasuneEngine
     from .setup import fetch, read_wav, write_wav
     from .t4 import T4Engine
 

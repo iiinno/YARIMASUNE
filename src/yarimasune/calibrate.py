@@ -8,7 +8,7 @@ any open-license speech corpus matching their target language/domain.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 

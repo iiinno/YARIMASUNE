@@ -387,8 +387,8 @@ class SmallEngine:
                 return {k: f.get_tensor(k) for k in f.keys()}
 
         cfg = ModelConfig.from_params(json.loads((artifact / "config.json").read_text())["model"])
-        experts = "lm_experts_nvfp4.safetensors"
-        weights = ChainMap(read("lm_dense.safetensors"), OnDisk(artifact / experts) if stream else read(experts))
+        experts_file = "lm_experts_nvfp4.safetensors"
+        weights = ChainMap(read("lm_dense.safetensors"), OnDisk(artifact / experts_file) if stream else read(experts_file))
         return cls(
             Backbone(cfg, weights, experts if experts is not None else __import__("yarimasune.kernels", fromlist=["default_experts"]).default_experts(device), device, stream=stream),
             SuperBPE.load(artifact / "tokenizer.json"),
@@ -573,3 +573,26 @@ class SmallEngine:
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
         self.decoder.model.eager_shapes.clear()  # a length seen twice would be captured as a CUDA graph, for one replay
         return self.decoder.decode(codes.long().t()[None])[0].float().cpu()
+
+
+DECODE_FRAMES = 512  # frames of a run of the decoder's trunk, with the padding: about 8 takes; 16 are slower than 4
+
+
+@torch.inference_mode()
+def decode_together(decoder, codes: list[torch.Tensor], frames: int = DECODE_FRAMES) -> list[torch.Tensor]:
+    """Waveforms of takes [T, 10]. Takes of similar length, up to ``frames`` with their padding, share a run of the
+    decoder's trunk, which is causal: what is behind the end of a take changes nothing before it. The head looks a little
+    ahead, so it gets every take alone and without padding."""
+    batches: list[list[int]] = []
+    for i in sorted(range(len(codes)), key=lambda i: -len(codes[i])):
+        if not batches or (len(batches[-1]) + 1) * len(codes[batches[-1][0]]) > frames:
+            batches.append([])
+        batches[-1].append(i)
+    waves: list = [None] * len(codes)
+    for batch in batches:
+        padded = torch.nn.utils.rnn.pad_sequence([codes[i].long() for i in batch], batch_first=True)
+        hidden = decoder.model.decode_trunk(padded.transpose(1, 2).to(decoder.device))
+        width = hidden.shape[-1] // padded.shape[1]
+        for i, states in zip(batch, hidden):
+            waves[i] = (decoder.model.synthesize(states[None, :, :width * len(codes[i])]) * decoder.headroom_gain)[0].float().cpu()
+    return waves

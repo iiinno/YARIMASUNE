@@ -58,6 +58,48 @@ class EngineAndT4Test(unittest.TestCase):
         self.assertEqual(tk.cb_cfg, cb_cfg)
         self.assertEqual(tk.cb_temp, cb_temp)
 
+    def test_decode_together_batches_trunk_and_synthesizes_unpadded(self):
+        from yarimasune.base import decode_together
+
+        class _FakeModel:
+            def __init__(self):
+                self.trunk_shapes = []
+                self.synth_lengths = []
+
+            def decode_trunk(self, x):
+                self.trunk_shapes.append(tuple(x.shape))
+                b, _, t = x.shape
+                out = torch.zeros(b, 4, t * 2, dtype=torch.float32)
+                for i in range(b):
+                    out[i] = float(x[i, 0, 0])
+                return out
+
+            def synthesize(self, states):
+                self.synth_lengths.append(int(states.shape[-1]))
+                return states[:, 0, :]
+
+        class _FakeDecoder:
+            def __init__(self):
+                self.device = "cpu"
+                self.headroom_gain = 1.0
+                self.model = _FakeModel()
+
+        dec = _FakeDecoder()
+        c0 = torch.full((10, 10), 1, dtype=torch.int16)
+        c1 = torch.full((300, 10), 2, dtype=torch.int16)
+        c2 = torch.full((20, 10), 3, dtype=torch.int16)
+        waves = decode_together(dec, [c0, c1, c2], frames=512)
+        self.assertEqual(dec.model.trunk_shapes, [(1, 10, 300), (2, 10, 20)])
+        self.assertEqual(dec.model.synth_lengths, [600, 40, 20])
+        self.assertEqual([len(w) for w in waves], [20, 600, 40])
+        self.assertEqual([float(w[0]) for w in waves], [1.0, 2.0, 3.0])
+
+    def test_make_attnres_bank_returns_cpu_bank_on_cpu(self):
+        from yarimasune.kernels import AttnResBank, make_attnres_bank
+
+        bank = make_attnres_bank(3, 2, 16, 1e-6, "cpu", torch.float32)
+        self.assertIs(type(bank), AttnResBank)
+
 
 if __name__ == "__main__":
     unittest.main()

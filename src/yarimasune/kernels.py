@@ -616,6 +616,12 @@ class FusedAttnResBank(AttnResBank):
         return out
 
 
+def make_attnres_bank(blocks: int, rows: int, dim: int, eps: float, device, dtype: torch.dtype) -> AttnResBank:
+    """Return ``FusedAttnResBank`` on CUDA when Triton is available, otherwise ``AttnResBank``."""
+    kind = FusedAttnResBank if (triton is not None and torch.device(device).type == "cuda") else AttnResBank
+    return kind(blocks, rows, dim, eps, device, dtype)
+
+
 def _power_of_two(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
