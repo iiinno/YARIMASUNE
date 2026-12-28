@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 import yarimasune
-from yarimasune.calibrate import compute_nonuniform_keep, load_router_mass, save_router_mass
+from yarimasune.calibrate import calibrate_router_mass, compute_nonuniform_keep, load_router_mass, save_router_mass
 from yarimasune.cli import build_parser
 from yarimasune.setup import fetch, read_wav, write_wav
 
@@ -63,6 +66,59 @@ class PublicApiTest(unittest.TestCase):
         self.assertEqual((a2.cmd, a2.avg_experts, a2.takes), ("speak", 96, 4))
         a3 = parser.parse_args(["calibrate", "--prompts", "p.txt", "-o", "r.npz"])
         self.assertEqual(a3.cmd, "calibrate")
+
+    def test_calibrate_router_mass_uses_backbone_record_and_no_reference(self):
+        class _FakeTensor:
+            def __init__(self, arr):
+                self._arr = arr
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+        class _FakeLm:
+            def __init__(self):
+                self.mass = "previous"
+                self.record_calls = 0
+
+            def record(self):
+                self.record_calls += 1
+                self.mass = _FakeTensor(np.zeros((2, 4), dtype=np.float32))
+                return self.mass
+
+        class _FakeEngine:
+            def __init__(self):
+                self.lm = _FakeLm()
+                self.seen_takes = None
+
+            def generate_fast(self, takes, sampling=None):
+                self.seen_takes = takes
+                self.lm.mass._arr[0, 1] += 0.75
+                self.lm.mass._arr[1, 3] += 0.25
+                return []
+
+        sentinel_no_ref = object()
+        fake_base = types.ModuleType("yarimasune.base")
+        fake_base.NO_REFERENCE = sentinel_no_ref
+        fake_base.Take = lambda **kw: kw
+
+        eng = _FakeEngine()
+        with patch.dict(sys.modules, {"yarimasune.base": fake_base}):
+            mass = calibrate_router_mass(eng, ["hello", "world"], seed=10)
+
+        self.assertEqual(eng.lm.record_calls, 1)
+        self.assertEqual(eng.lm.mass, "previous")
+        self.assertEqual(mass.dtype, np.float64)
+        self.assertEqual(mass.shape, (2, 4))
+        self.assertAlmostEqual(mass[0, 1], 0.75)
+        self.assertAlmostEqual(mass[1, 3], 0.25)
+        self.assertEqual([t["seed"] for t in eng.seen_takes], [10, 11])
+        self.assertTrue(all(t["voice"] is sentinel_no_ref for t in eng.seen_takes))
 
 
 class SecurityAuditSelfTest(unittest.TestCase):

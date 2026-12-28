@@ -85,7 +85,7 @@ def cmd_info(_args: argparse.Namespace) -> int:
 def cmd_speak(args: argparse.Namespace) -> int:
     import torch
 
-    from .base import Take, use_official_source
+    from .base import NO_REFERENCE, Take, use_official_source
     from .calibrate import load_router_mass
     from .engine import YarimasuneEngine, compute_nonuniform_keep
     from .setup import fetch, read_wav, write_wav
@@ -117,7 +117,7 @@ def cmd_speak(args: argparse.Namespace) -> int:
     else:
         eng = YarimasuneEngine.load(weights_dir, precision="nvfp4", keep_indices=keep, device="cuda")
 
-    voice = eng.voice([read_wav(p) for p in args.ref_wav], args.ref_text) if use_ref else None
+    voice = eng.voice([read_wav(p) for p in args.ref_wav], args.ref_text) if use_ref else NO_REFERENCE
     takes = [
         Take(
             text=args.text,

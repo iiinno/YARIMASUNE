@@ -87,47 +87,31 @@ def calibrate_router_mass(
     The returned ``[n_moe_layers, n_experts]`` float64 matrix can be passed directly to
     ``yarimasune.compute_nonuniform_keep(mass, avg_k=...)`` and saved with ``save_router_mass``.
     """
-    import torch
-    from .base import Take
+    from dataclasses import replace
+    from .base import NO_REFERENCE, Take
 
     lm = engine.lm
-    cfg = lm.cfg
-    moe_layers = [l for l in range(1, cfg.n_layers)]
-    mass = np.zeros((len(moe_layers), cfg.n_experts), dtype=np.float64)
-
-    orig_moe = lm._moe
-
-    def _recording_moe(layer: int, x: torch.Tensor):
-        w = lm.layers[layer]
-        raw = x @ w["ffn_in"].T
-        logits = raw[:, cfg.routed_dim :].float() * torch.rsqrt(
-            x.float().square().mean(-1, keepdim=True) + cfg.norm_eps
-        )
-        probs = torch.sigmoid(logits)
-        _, ids = torch.topk(probs + w["router_bias"].float(), cfg.top_k, dim=-1)
-        weights = probs.gather(-1, ids)
-        weights = weights / weights.sum(-1, keepdim=True)
-        idx_np = ids.detach().cpu().numpy().ravel()
-        w_np = weights.detach().cpu().numpy().ravel()
-        np.add.at(mass[layer - 1], idx_np, w_np)
-        return orig_moe(layer, x)
-
-    lm._moe = _recording_moe
+    prev_mass = lm.mass
+    recorded = lm.record()
     try:
+        resolved_voice = NO_REFERENCE if voice is None else voice
         takes = [
-            Take(text=t, voice=voice, seed=seed + i, instructions=instructions)
+            Take(text=t, voice=resolved_voice, seed=seed + i, instructions=instructions)
             for i, t in enumerate(texts)
         ]
         # Limit generation length during calibration when supported by sampling
-        from dataclasses import replace
-        from zonos3.sampling import AUDIO_DEFAULT
-
-        sampling = replace(AUDIO_DEFAULT, max_frames=max_steps) if hasattr(AUDIO_DEFAULT, "max_frames") else None
+        try:
+            from zonos3.sampling import AUDIO_DEFAULT
+        except ImportError:
+            sampling = None
+        else:
+            sampling = replace(AUDIO_DEFAULT, max_frames=max_steps) if hasattr(AUDIO_DEFAULT, "max_frames") else None
         if hasattr(engine, "generate_fast"):
             engine.generate_fast(takes, sampling=sampling)
         else:
             engine.generate(takes, sampling=sampling)
+        mass = np.asarray(recorded.detach().cpu().numpy(), dtype=np.float64).copy()
     finally:
-        lm._moe = orig_moe
+        lm.mass = prev_mass
 
     return mass
