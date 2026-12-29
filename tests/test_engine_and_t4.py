@@ -1,4 +1,4 @@
-"""Engine tensor slicing, T4 WeightFile preadv slicing, and 1/64 residual scaling tests."""
+"""Engine tensor slicing, WeightFile preadv slicing, and 1/64 residual scaling tests."""
 
 from __future__ import annotations
 
@@ -31,10 +31,10 @@ class EngineAndT4Test(unittest.TestCase):
         torch.testing.assert_close(sliced["ffn_in"][routed_dim:], ffn_in[routed_dim + keep])
         torch.testing.assert_close(sliced["router_bias"], router_bias[keep])
 
-    def test_t4_weight_file_preadv_matches_safetensors_full_and_sliced(self):
+    def test_weight_file_preadv_matches_safetensors_full_and_sliced(self):
         from safetensors.torch import save_file
 
-        from yarimasune.t4 import WeightFile
+        from yarimasune.weights import WeightFile
 
         w = {
             "dense": torch.randn(12, 8, dtype=torch.float16),

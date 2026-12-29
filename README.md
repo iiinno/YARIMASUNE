@@ -126,7 +126,8 @@ src/yarimasune/
 ├── base.py        # Non-Hopper base engine, Take/Voice/Cache types, official source loader
 ├── kernels.py     # Self-contained Triton kernels (GDN, NVFP4 grouped & dp4a/block, AttnRes, GPU sampler)
 ├── engine.py      # Single-GPU YarimasuneEngine (L4 / RTX / A100), CUDA Graphs, continuous slot recycling
-├── t4.py          # Dual-T4 T4Engine (24+24 layer split, 1/64 FP16 residual, 2-lane pipeline, pinned async loader)
+├── t4.py          # Dual-T4 T4Engine (24+24 layer split, 1/64 FP16 residual, 2-lane pipeline)
+├── weights.py     # safetensors to GPU through pinned buffers, only the kept experts (low host RAM)
 ├── calibrate.py   # Per-layer MoE router mass calibration utility (router.npz)
 └── cli.py         # `yarimasune info | speak | calibrate`
 ```

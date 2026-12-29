@@ -26,6 +26,7 @@ from torch.nn import functional as F
 
 from . import base as se
 from .calibrate import compute_nonuniform_keep as compute_nonuniform_keep
+from .weights import WeightFile, on
 
 SLOTS = 32  # rows of a batch: takes, or a take and its twin
 SMALL_BATCH = 8  # up to here a CUDA graph over rows that have ended is faster than a smaller batch without one
@@ -78,13 +79,6 @@ def slice_moe_layer_tensors(
     return out
 
 
-def read_experts(file, name: str, keep: np.ndarray) -> torch.Tensor:
-    """Rows ``keep`` (sorted) of a tensor in an open safetensors file; rows that follow each other are read at once."""
-    rows = file.get_slice(name)
-    runs = np.split(keep, np.flatnonzero(np.diff(keep) != 1) + 1)
-    return torch.cat([rows[int(run[0]): int(run[-1]) + 1] for run in runs])
-
-
 def read_layer(get: Callable, names, cfg, l: int, keep: np.ndarray | None, dtype: torch.dtype,
                device="cpu") -> dict[str, torch.Tensor]:
     """A layer with the experts ``keep`` only, by default all. ``get(name, keep)`` reads a tensor, best to ``device``."""
@@ -134,7 +128,7 @@ def shrink(cache: se.Cache, rows: torch.Tensor) -> se.Cache:
 
 
 class YarimasuneBackbone(se.Backbone):
-    """Backbone loaded lazily on CPU with per-layer expert slicing and no ``head.text``."""
+    """Backbone whose files go straight to the GPU, with per-layer expert slicing and no ``head.text``."""
 
     def __init__(
         self,
@@ -146,7 +140,6 @@ class YarimasuneBackbone(se.Backbone):
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
     ):
-        from safetensors import safe_open
         from zonos3 import reference
 
         self.ref, self.cfg, self.experts, self.device, self.dtype = reference, cfg, experts, device, dtype
@@ -158,34 +151,17 @@ class YarimasuneBackbone(se.Backbone):
 
         if keep_indices is not None and len(keep_indices) != len(self.moe_layers):
             raise ValueError(f"keep_indices has {len(keep_indices)} layers, expected {len(self.moe_layers)}")
+        with on(device), WeightFile(artifact / "lm_dense.safetensors", device) as dense, \
+             WeightFile(artifact / f"lm_experts_{precision}.safetensors", device) as packed:
+            def get(name: str, keep: np.ndarray | None = None) -> torch.Tensor:
+                return dense.read(name) if name in dense.tensors else packed.read(name, keep)
 
-        dense_path = artifact / "lm_dense.safetensors"
-        experts_path = artifact / f"lm_experts_{precision}.safetensors"
-
-        with safe_open(str(dense_path), framework="pt", device="cpu") as f_dense, \
-             safe_open(str(experts_path), framework="pt", device="cpu") as f_exp:
-            dense_keys = set(f_dense.keys())
-            exp_keys = set(f_exp.keys())
-
-            def get_cpu(name: str, keep: np.ndarray | None = None) -> torch.Tensor:
-                if name in dense_keys:
-                    return f_dense.get_tensor(name)
-                return f_exp.get_tensor(name) if keep is None else read_experts(f_exp, name, keep)
-
-            proxy = {k: True for k in dense_keys | exp_keys}
-
-            self.w = {
-                k: f_dense.get_tensor(k).to(device=device, dtype=dtype)
-                for k in ("emb.audio0", "emb.audio1", "emb.text", "head.audio")
-            }
-            self.queries = f_dense.get_tensor("queries").to(device=device, dtype=dtype)
-            self.out_norm = f_dense.get_tensor("out_norm").to(device=device, dtype=dtype)
+            self.w = {k: get(k).to(dtype) for k in ("emb.audio0", "emb.audio1", "emb.text", "head.audio")}
+            self.queries, self.out_norm = get("queries").to(dtype), get("out_norm").to(dtype)
             self.rope = reference.rope_table(cfg.head_dim, cfg.max_seqlen, cfg.rope_theta, device=device)
-
-            self.layers = []
-            for l in range(cfg.n_layers):
-                keep = keep_indices[l - self.moe_layers[0]] if cfg.is_moe(l) and keep_indices is not None else None
-                self.layers.append({k: v.to(device) for k, v in read_layer(get_cpu, proxy, cfg, l, keep, dtype).items()})
+            keeps = dict(zip(self.moe_layers, keep_indices or [None] * len(self.moe_layers), strict=True))
+            self.layers = [read_layer(get, dense.tensors | packed.tensors, cfg, l, keeps.get(l), dtype, device)
+                           for l in range(cfg.n_layers)]
 
         gc.collect()
         if str(device).startswith("cuda") and torch.cuda.is_available():
