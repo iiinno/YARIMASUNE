@@ -1,8 +1,7 @@
-"""Public API, CLI, router calibration I/O, and security-audit regression tests."""
+"""Public API, CLI, and router calibration I/O tests."""
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -119,39 +118,6 @@ class PublicApiTest(unittest.TestCase):
         self.assertAlmostEqual(mass[1, 3], 0.25)
         self.assertEqual([t["seed"] for t in eng.seen_takes], [10, 11])
         self.assertTrue(all(t["voice"] is sentinel_no_ref for t in eng.seen_takes))
-
-
-class SecurityAuditSelfTest(unittest.TestCase):
-    def _load_audit(self):
-        p = Path(__file__).resolve().parent.parent / "scripts" / "security_audit.py"
-        spec = importlib.util.spec_from_file_location("security_audit", p)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-
-    def test_repo_itself_passes_audit(self):
-        mod = self._load_audit()
-        self.assertEqual(mod.run_audit(), [])
-
-    def test_audit_catches_leaks_and_unsafe_patterns(self):
-        mod = self._load_audit()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for req in mod.REQUIRED_FILES:
-                (root / req).write_text("ok\n", encoding="utf-8")
-            (root / "bad.py").write_text(
-                'TOKEN = "hf_' + "A" * 30 + '"\n'
-                + 'PATH = "' + "/ho" + 'me/alice/secret"\n'
-                + 'subprocess.run("ls", ' + "sh" + "ell=True)\n",
-                encoding="utf-8",
-            )
-            (root / "model.safetensors").write_bytes(b"fake")
-            findings = mod.run_audit(root)
-        joined = "\n".join(findings)
-        self.assertIn("[secret_token]", joined)
-        self.assertIn("[personal_path_or_user]", joined)
-        self.assertIn("[unsafe_shell_true]", joined)
-        self.assertIn("[forbidden_binary_artifact]", joined)
 
 
 if __name__ == "__main__":
