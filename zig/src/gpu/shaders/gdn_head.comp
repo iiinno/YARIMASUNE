@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+// 値の頭1つ: 状態を減衰させ、k との差分を書き込み、q で読む。列 j は互いに独立なので、1列を1つの実行単位が受け持つ。
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    F32 mixed;
+    F32 conv;
+    F32 a_log;
+    F32 dt_bias;
+    F32 weight;
+    F32 state;       // [v_heads, HD, HD]
+    F32 y;
+    uint conv_dim;
+    uint qk_heads;
+    uint v_heads;
+};
+shared float part[128 / MIN_SUBGROUP];
+
+void main() {
+    uint j = gl_LocalInvocationIndex;
+    uint h = gl_WorkGroupID.x;
+    uint q = h / (v_heads / qk_heads) * HD;
+    uint k = q + qk_heads * HD;
+    uint gates = conv_dim + v_heads * HD;
+    float a = mixed.v[gates + h] + dt_bias.v[h];
+    float softplus = a > 20.0 ? a : log(1.0 + exp(a));
+    float decay = exp(-exp(a_log.v[h]) * softplus);
+    float beta = 1.0 / (1.0 + exp(-mixed.v[gates + v_heads + h]));
+    uint s0 = h * HD * HD + j;
+
+    float read = 0.0;
+    for (uint i0 = 0; i0 < HD; i0 += 16) {
+        [[unroll]] for (uint i = i0; i < i0 + 16; i++) read += state.v[s0 + i * HD] * conv.v[k + i];
+    }
+    float delta = (conv.v[(2 * qk_heads + h) * HD + j] - decay * read) * beta;
+    float o = 0.0;
+    for (uint i0 = 0; i0 < HD; i0 += 16) {
+        float s[16];
+        [[unroll]] for (uint i = 0; i < 16; i++) s[i] = decay * state.v[s0 + (i0 + i) * HD] + conv.v[k + i0 + i] * delta;
+        [[unroll]] for (uint i = 0; i < 16; i++) {
+            state.v[s0 + (i0 + i) * HD] = s[i];
+            o += s[i] * conv.v[q + i0 + i];
+        }
+    }
+    o *= inversesqrt(float(HD));
+    float square = subgroupAdd(o * o);
+    if (subgroupElect()) part[gl_SubgroupID] = square;
+    barrier();
+    square = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) square += part[g];
+    y.v[h * HD + j] = o * inversesqrt(square / float(HD) + 1e-5) * weight.v[j] * silu(mixed.v[conv_dim + h * HD + j]);
+}

@@ -1,0 +1,50 @@
+#version 460
+#include "common.glsl"
+// 専門家の後半。選ばれた専門家の出力を score で重みづけして足すところまで行う: y = sum_k score[k] * w2[k] hidden[k]
+layout(constant_id = 0) const uint ROWS = 4;
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    U32 pool;
+    F32 global;
+    Vec4 hidden;
+    F32 y;
+    Route route;
+    uint stride;
+    uint words;      // w2 の1行の語数
+    uint start;      // 専門家の先頭から w2 までの語数
+    uint n_out;
+    uint top;
+};
+shared float part[64 / MIN_SUBGROUP][ROWS];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) acc[r] = 0.0;
+    for (uint k = 0; k < top; k++) {
+        uint slot = route.slot[k];
+        uint base = slot * stride + start;
+        uint scales = base + n_out * words;
+        float weight = route.score[k] * global.v[2 * slot + 1] * E2M1_UNIT;
+        for (uint w = gl_LocalInvocationIndex; w < words; w += 64) {
+            vec4 lo = hidden.v[2 * (k * words + w)] * weight;
+            vec4 hi = hidden.v[2 * (k * words + w) + 1] * weight;
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                uint c = pool.v[base + (row0 + r) * words + w];
+                uint at = (row0 + r) * (words / 2) + w / 2;
+                float s = e4m3(pool.v[scales + at / 4] >> (8 * (at & 3)));
+                acc[r] += e2m1Dot(c, lo, hi) * s;
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float s = subgroupAdd(acc[r]);
+        if (subgroupElect()) part[gl_SubgroupID][r] = s;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < ROWS) {
+        float s = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += part[g][gl_LocalInvocationIndex];
+        y.v[row0 + gl_LocalInvocationIndex] = s;
+    }
+}

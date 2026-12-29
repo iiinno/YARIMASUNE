@@ -1,0 +1,63 @@
+#version 460
+#include "common.glsl"
+#include "half.glsl"
+// 1フレームの LayerNorm。CONV なら、その前に 7 点の因果的な畳み込みをチャンネルごとに掛ける。
+layout(constant_id = 0) const uint WORDS = 192; // 次元 / 4
+layout(constant_id = 1) const bool CONV = false;
+layout(constant_id = 2) const bool HALF = true; // 結果を 16 bit で書く
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    Vec4 x;
+    Vec4 y;
+    Vec4 weight;
+    Vec4 bias;
+    Vec4 taps;       // [7][次元]
+    Vec4 tap_bias;
+    float eps;
+    uint first;
+};
+const uint EACH = (WORDS + 63) / 64;
+shared float part[64 / MIN_SUBGROUP];
+
+float total(float mine) {
+    mine = subgroupAdd(mine);
+    if (subgroupElect()) part[gl_SubgroupID] = mine;
+    barrier();
+    float s = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) s += part[g];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint t = first + gl_WorkGroupID.y;
+    vec4 v[EACH];
+    float sum = 0.0;
+    [[unroll]] for (uint i = 0; i < EACH; i++) {
+        uint c = gl_LocalInvocationIndex + 64 * i;
+        v[i] = vec4(0.0);
+        if (c >= WORDS) continue;
+        if (CONV) {
+            v[i] = tap_bias.v[c];
+            [[unroll]] for (uint j = 0; j < 7; j++) if (t + j >= 6) v[i] += x.v[(t + j - 6) * WORDS + c] * taps.v[j * WORDS + c];
+        } else {
+            v[i] = x.v[t * WORDS + c];
+        }
+        sum += v[i].x + v[i].y + v[i].z + v[i].w;
+    }
+    float mean = total(sum) / float(4 * WORDS);
+    float square = 0.0;
+    [[unroll]] for (uint i = 0; i < EACH; i++) {
+        if (gl_LocalInvocationIndex + 64 * i >= WORDS) continue;
+        v[i] -= mean;
+        square += dot(v[i], v[i]);
+    }
+    float inv = inversesqrt(total(square) / float(4 * WORDS) + eps);
+    [[unroll]] for (uint i = 0; i < EACH; i++) {
+        uint c = gl_LocalInvocationIndex + 64 * i;
+        if (c >= WORDS) continue;
+        vec4 o = v[i] * inv * weight.v[c] + bias.v[c];
+        if (HALF) HVec4(y).v[bundled4(t, c, WORDS)] = f16vec4(o);
+        else y.v[t * WORDS + c] = o;
+    }
+}

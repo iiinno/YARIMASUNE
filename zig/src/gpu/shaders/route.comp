@@ -1,0 +1,62 @@
+#version 460
+#include "common.glsl"
+// 専門家を上位 top 個だけ選ぶ。順位は logit - bias、重みは選んだ logit の softmax。
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    F32 raw;         // [n_experts]
+    F32 u;           // 層への入力 [dim]
+    F32 bias;
+    U32 slots;       // 専門家の番号から、GPU に置いた場所へ。枝刈りしたものは 0xffffffff
+    Route route;
+    uint dim;
+    uint n_experts;
+    uint top;
+    float eps;
+};
+shared float part[128 / MIN_SUBGROUP];
+shared float logit[256];
+shared float rank[256];
+shared vec2 found[128 / MIN_SUBGROUP];
+shared uint best[MAX_TOP];
+
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    float square = 0.0;
+    for (uint i = me; i < dim; i += 128) square += u.v[i] * u.v[i];
+    square = subgroupAdd(square);
+    if (subgroupElect()) part[gl_SubgroupID] = square;
+    barrier();
+    square = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) square += part[g];
+    float inv = inversesqrt(square / float(dim) + eps);
+    for (uint e = me; e < n_experts; e += 128) {
+        logit[e] = raw.v[e] * inv;
+        rank[e] = slots.v[e] == 0xffffffffu ? -1e30 : logit[e] - bias.v[e];
+    }
+    barrier();
+    // 最大のものを top 回取り出す。同点なら番号の小さいほう。
+    for (uint k = 0; k < top; k++) {
+        vec2 mine = vec2(-2e30, 0.0); // 順位と、番号の符号を変えたもの
+        for (uint e = me; e < n_experts; e += 128) if (rank[e] > mine.x) mine = vec2(rank[e], -float(e));
+        float high = subgroupMax(mine.x);
+        float low = subgroupMax(mine.x == high ? mine.y : -1e30);
+        if (subgroupElect()) found[gl_SubgroupID] = vec2(high, low);
+        barrier();
+        if (me == 0) {
+            vec2 b = found[0];
+            for (uint g = 1; g < gl_NumSubgroups; g++) if (found[g].x > b.x || (found[g].x == b.x && found[g].y > b.y)) b = found[g];
+            best[k] = uint(-b.y);
+            rank[best[k]] = -3e30;
+        }
+        barrier();
+    }
+    if (me != 0) return;
+    float peak = -1e30;
+    for (uint k = 0; k < top; k++) peak = max(peak, logit[best[k]]);
+    float total = 0.0;
+    for (uint k = 0; k < top; k++) total += exp(logit[best[k]] - peak);
+    for (uint k = 0; k < top; k++) {
+        route.slot[k] = slots.v[best[k]];
+        route.score[k] = exp(logit[best[k]] - peak) / total;
+    }
+}

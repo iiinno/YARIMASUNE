@@ -1,0 +1,103 @@
+#version 460
+#include "common.glsl"
+#include "half.glsl"
+// 直前 context フレーム(自分を含む)だけを見る注意。続いた8フレームの質問をまとめて計算する。
+// 鍵も8つずつの束で扱う。内積では1つの実行単位が1束の鍵を、集約では4要素と束の1/4を受け持つ。
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    HVec4 states;    // [q k v][頭][t][64] の束
+    HVec4 y;         // [t][頭][64] の束
+    uint frames;     // 8 の倍数に切り上げた数
+    uint heads;
+    uint context;    // 497 以下。鍵の束が 64 個に収まる
+    uint first;
+};
+const uint Q = BUNDLE;
+const uint WORDS = 16;  // 頭の幅 / 4
+const uint SHARES = 4;  // 集約で鍵を分ける数
+shared f16vec4 weight[64][Q][2];
+shared vec4 part[64 / MIN_SUBGROUP][Q / 4];
+shared vec4 sums[SHARES - 1][WORDS][Q];
+
+void main() {
+    uint j = gl_LocalInvocationIndex;
+    uint tile = first + gl_WorkGroupID.y;
+    uint f0 = tile * Q;
+    uint head = gl_WorkGroupID.x;
+    uint queries = (head * frames + f0) * WORDS;
+    uint keys = heads * frames * WORDS;
+    uint from = (f0 + 1 > context ? f0 + 1 - context : 0) / BUNDLE; // 最初の鍵の束
+    uint n = tile + 1 - from;
+
+    // 鍵ごとの点数。積は 16 bit のまま足し、誤差がたまる前に 32 bit の和へ移す。
+    float score[Q][BUNDLE];
+    [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) score[q][k] = -1e30;
+    vec4 peak[2] = {vec4(-1e30), vec4(-1e30)};
+    if (j < n) {
+        uint at = keys + (head * frames + (from + j) * BUNDLE) * WORDS;
+        float acc[Q][BUNDLE];
+        [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) acc[q][k] = 0.0;
+        [[unroll]] for (uint w0 = 0; w0 < WORDS; w0 += 8) {
+            f16vec2 some[Q][BUNDLE];
+            [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) some[q][k] = f16vec2(0.0);
+            [[unroll]] for (uint w = w0; w < w0 + 8; w++) {
+                f16vec4 a[Q];
+                [[unroll]] for (uint q = 0; q < Q; q++) a[q] = states.v[queries + w * BUNDLE + q] * float16_t(0.125);
+                [[unroll]] for (uint k = 0; k < BUNDLE; k++) {
+                    f16vec4 b = states.v[at + w * BUNDLE + k];
+                    [[unroll]] for (uint q = 0; q < Q; q++) some[q][k] = fma(a[q].zw, b.zw, fma(a[q].xy, b.xy, some[q][k]));
+                }
+            }
+            [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) acc[q][k] += float(some[q][k].x) + float(some[q][k].y);
+        }
+        [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) {
+            uint t = (from + j) * BUNDLE + k, f = f0 + q;
+            if (t <= f && f < t + context) score[q][k] = acc[q][k];
+            peak[q / 4][q % 4] = max(peak[q / 4][q % 4], score[q][k]);
+        }
+    }
+
+    [[unroll]] for (uint h = 0; h < 2; h++) peak[h] = subgroupMax(peak[h]);
+    if (subgroupElect()) { part[gl_SubgroupID][0] = peak[0]; part[gl_SubgroupID][1] = peak[1]; }
+    barrier();
+    for (uint g = 0; g < gl_NumSubgroups; g++) [[unroll]] for (uint h = 0; h < 2; h++) peak[h] = max(peak[h], part[g][h]);
+    barrier();
+    vec4 total[2] = {vec4(0.0), vec4(0.0)};
+    if (j < n) {
+        [[unroll]] for (uint q = 0; q < Q; q++) [[unroll]] for (uint k = 0; k < BUNDLE; k++) {
+            float e = exp(score[q][k] - peak[q / 4][q % 4]);
+            total[q / 4][q % 4] += e;
+            weight[j][q][k / 4][k % 4] = float16_t(e);
+        }
+    }
+    [[unroll]] for (uint h = 0; h < 2; h++) total[h] = subgroupAdd(total[h]);
+    if (subgroupElect()) { part[gl_SubgroupID][0] = total[0]; part[gl_SubgroupID][1] = total[1]; }
+    barrier();
+    total[0] = total[1] = vec4(0.0);
+    for (uint g = 0; g < gl_NumSubgroups; g++) [[unroll]] for (uint h = 0; h < 2; h++) total[h] += part[g][h];
+
+    uint word = j % WORDS, share = j / WORDS;
+    uint values = 2 * keys + (head * frames + from * BUNDLE) * WORDS + word * BUNDLE;
+    vec4 o[Q];
+    [[unroll]] for (uint q = 0; q < Q; q++) o[q] = vec4(0.0);
+    for (uint b = share; b < n; b += SHARES) {
+        f16vec4 some[Q];
+        [[unroll]] for (uint q = 0; q < Q; q++) some[q] = f16vec4(0.0);
+        [[unroll]] for (uint h = 0; h < 2; h++) {
+            f16vec4 v[4];
+            [[unroll]] for (uint k = 0; k < 4; k++) v[k] = states.v[values + b * WORDS * BUNDLE + 4 * h + k];
+            [[unroll]] for (uint q = 0; q < Q; q++) {
+                f16vec4 w = weight[b][q][h];
+                some[q] = fma(v[3], w.wwww, fma(v[2], w.zzzz, fma(v[1], w.yyyy, fma(v[0], w.xxxx, some[q]))));
+            }
+        }
+        [[unroll]] for (uint q = 0; q < Q; q++) o[q] += vec4(some[q]);
+    }
+    if (share > 0) [[unroll]] for (uint q = 0; q < Q; q++) sums[share - 1][word][q] = o[q];
+    barrier();
+    if (share > 0) return;
+    [[unroll]] for (uint q = 0; q < Q; q++) {
+        [[unroll]] for (uint s = 0; s < SHARES - 1; s++) o[q] += sums[s][word][q];
+        y.v[bundled4(f0 + q, head * WORDS + word, heads * WORDS)] = f16vec4(o[q] / total[q / 4][q % 4]);
+    }
+}

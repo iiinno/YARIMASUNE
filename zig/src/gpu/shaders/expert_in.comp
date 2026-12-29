@@ -1,0 +1,44 @@
+#version 460
+#include "common.glsl"
+// 専門家の前半。w13 は値とゲートの行が交互に並ぶ: hidden = (w1 x) * silu(w3 x)。x は選ばれた専門家すべてに共通。
+layout(constant_id = 0) const uint ROWS = 16;
+// 1つの実行単位が、続きの 16 要素を ROWS 行ぶん受け持つ。幅は、1行をちょうど分けきる数にする。
+layout(local_size_x_id = 1) in;
+layout(push_constant) uniform Push {
+    UVec2 pool;       // [専門家][w13 | w13 の倍率 | w2 | w2 の倍率]
+    F32 global;      // [専門家][w13, w2]
+    Vec4 x;
+    F32 hidden;      // [選んだ順][n_hidden]
+    Route route;
+    uint stride;     // 専門家1つの大きさ(8バイト単位)
+    uint n_hidden;
+};
+shared float part[gl_WorkGroupSize.x / MIN_SUBGROUP + 1][ROWS];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    uint k = gl_WorkGroupID.y;
+    uint slot = route.slot[k];
+    uint base = slot * stride;
+    uint width = gl_WorkGroupSize.x;
+    uint i = gl_LocalInvocationIndex;
+    vec4 x0 = x.v[4 * i], x1 = x.v[4 * i + 1], x2 = x.v[4 * i + 2], x3 = x.v[4 * i + 3];
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        uvec2 c = pool.v[base + (row0 + r) * width + i];
+        uint at = (row0 + r) * width + i; // 倍率は 16 要素に1バイト
+        float s = e4m3(pool.v[base + 2 * n_hidden * width + at / 8][at / 4 & 1] >> (8 * (at & 3)));
+        acc[r] = (e2m1Dot(c.x, x0, x1) + e2m1Dot(c.y, x2, x3)) * s;
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float s = subgroupAdd(acc[r]);
+        if (subgroupElect()) part[gl_SubgroupID][r] = s;
+    }
+    barrier();
+    if (i < ROWS / 2) {
+        vec2 s = vec2(0.0);
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += vec2(part[g][2 * i], part[g][2 * i + 1]);
+        s *= global.v[2 * slot] * E2M1_UNIT;
+        hidden.v[k * n_hidden + row0 / 2 + i] = s.x * silu(s.y);
+    }
+}

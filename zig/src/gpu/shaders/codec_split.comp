@@ -1,0 +1,28 @@
+#version 460
+#include "common.glsl"
+#include "half.glsl"
+// qkv [t][3][頭][64] を [3][頭][t][64] に並べ替え、q と k には位置の回転をかける。どちらも束。
+layout(local_size_x = 16) in; // 4要素(隣り合う2要素の組が2つ)を1つの実行単位が受け持つ
+layout(push_constant) uniform Push {
+    HVec4 qkv;
+    HVec4 states;
+    F32 rope;        // [t][cos 32 | sin 32]
+    uint frames;     // 8 の倍数に切り上げた数
+    uint heads;
+    uint first;
+};
+
+void main() {
+    uint t = first + gl_WorkGroupID.y;
+    uint head = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationIndex;
+    uint at = t * 64 + 2 * i;
+    vec4 c = vec4(rope.v[at], rope.v[at], rope.v[at + 1], rope.v[at + 1]);
+    vec4 s = vec4(rope.v[at + 32], rope.v[at + 32], rope.v[at + 33], rope.v[at + 33]) * vec4(-1.0, 1.0, -1.0, 1.0);
+    [[unroll]] for (uint p = 0; p < 3; p++) {
+        uint part = p * heads + head;
+        vec4 v = vec4(qkv.v[bundled4(t, part * 16 + i, 3 * heads * 16)]);
+        if (p < 2) v = v * c + v.yxwz * s;
+        states.v[part * frames * 16 + bundled4(t, i, 16)] = f16vec4(v);
+    }
+}

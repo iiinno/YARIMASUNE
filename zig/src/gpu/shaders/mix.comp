@@ -1,0 +1,65 @@
+#version 460
+#include "common.glsl"
+// AttnRes。bank[done] が計算中の値で、それより前が過去の区切りの出力。
+// 計算中の値に直前の層の出力 add を足し、query との近さで bank を混ぜ、RMSNorm をかける。
+layout(constant_id = 0) const uint WORDS = 640; // dim / 4
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    Vec4 bank;
+    Vec4 add;
+    Vec4 query;
+    Vec4 weight;
+    Vec4 y;
+    uint done;
+    uint fresh;      // 1 なら、足す相手がない(区切りの最初か、入力そのもの)
+    float eps;
+};
+const uint MAX_BANK = 16;
+shared vec2 part[128 / MIN_SUBGROUP][MAX_BANK];
+
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    [[unroll]] for (uint i = me; i < WORDS; i += 128) {
+        vec4 s = add.v[i];
+        if (fresh == 0) s += bank.v[done * WORDS + i];
+        bank.v[done * WORDS + i] = s;
+    }
+    for (uint b = 0; b <= done; b++) {
+        vec2 d = vec2(0.0); // 近さと、自分自身との内積
+        [[unroll]] for (uint i = me; i < WORDS; i += 128) {
+            vec4 s = bank.v[b * WORDS + i];
+            d += vec2(dot(s, query.v[i]), dot(s, s));
+        }
+        d = subgroupAdd(d);
+        if (subgroupElect()) part[gl_SubgroupID][b] = d;
+    }
+    barrier();
+    float score[MAX_BANK];
+    float peak = -1e30;
+    for (uint b = 0; b <= done; b++) {
+        vec2 d = vec2(0.0);
+        for (uint g = 0; g < gl_NumSubgroups; g++) d += part[g][b];
+        score[b] = d.x * inversesqrt(d.y / float(4 * WORDS) + eps);
+        peak = max(peak, score[b]);
+    }
+    float total = 0.0;
+    for (uint b = 0; b <= done; b++) {
+        score[b] = exp(score[b] - peak);
+        total += score[b];
+    }
+    barrier();
+    float square = 0.0;
+    [[unroll]] for (uint i = me; i < WORDS; i += 128) {
+        vec4 s = vec4(0.0);
+        for (uint b = 0; b <= done; b++) s += bank.v[b * WORDS + i] * (score[b] / total);
+        y.v[i] = s;
+        square += dot(s, s);
+    }
+    square = subgroupAdd(square);
+    if (subgroupElect()) part[gl_SubgroupID][0].x = square;
+    barrier();
+    square = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) square += part[g][0].x;
+    float inv = inversesqrt(square / float(4 * WORDS) + eps);
+    [[unroll]] for (uint i = me; i < WORDS; i += 128) y.v[i] *= inv * weight.v[i];
+}

@@ -1,0 +1,4 @@
+# check_*.py に要るパッケージ。版は動作を確かめた環境 (Python 3.12) の版。
+numpy>=2.5.5
+safetensors>=0.8.0
+torch>=2.16.0

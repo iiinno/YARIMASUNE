@@ -1,0 +1,38 @@
+#version 460
+#include "common.glsl"
+// y = W x。W は 8 bit [n_out, 64 * blocks]、倍率は1区画(64要素)ごと。
+// 1つの実行単位が、続きの 16 要素を ROWS 行ぶん受け持つ。1度に読む幅が広いほど、メモリの帯域を使い切れる。
+layout(constant_id = 0) const uint ROWS = 4;
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    UVec4 code;
+    F32 scale;
+    Vec4 x;
+    F32 y;
+    uint blocks;
+};
+shared float part[64 / MIN_SUBGROUP][ROWS];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) acc[r] = 0.0;
+    for (uint w = gl_LocalInvocationIndex; w < 4 * blocks; w += 64) {
+        mat4 xv = mat4(x.v[4 * w], x.v[4 * w + 1], x.v[4 * w + 2], x.v[4 * w + 3]);
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            uvec4 c = code.v[(row0 + r) * 4 * blocks + w];
+            float d = dot(int8x4(c.x), xv[0]) + dot(int8x4(c.y), xv[1]) + dot(int8x4(c.z), xv[2]) + dot(int8x4(c.w), xv[3]);
+            acc[r] += d * scale.v[(row0 + r) * blocks + w / 4];
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float s = subgroupAdd(acc[r]);
+        if (subgroupElect()) part[gl_SubgroupID][r] = s;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < ROWS) {
+        float s = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += part[g][gl_LocalInvocationIndex];
+        y.v[row0 + gl_LocalInvocationIndex] = s;
+    }
+}

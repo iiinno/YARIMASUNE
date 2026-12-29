@@ -1,0 +1,68 @@
+#version 460
+#include "common.glsl"
+#include "half.glsl"
+// 何フレームもまとめた行列積 y[t] = act(W x[t] * scale + bias)。W も x も 16 bit。
+// 1つの実行単位が FRAMES x ROWS の区画を受け持ち、読んだ値を使い回す。
+// 積は 16 bit のまま2つずつ足し、誤差がたまる前に 32 bit の和へ移す。
+layout(constant_id = 0) const bool GELU = false;
+layout(constant_id = 1) const bool ADD = false;   // 上書きせず、y (32 bit) に足し込む
+layout(constant_id = 2) const bool SCALE = false;
+layout(constant_id = 3) const bool BIAS = false;
+layout(constant_id = 4) const bool HALF = true;   // 上書きするとき、16 bit で書く
+layout(constant_id = 5) const bool FULL_X = false; // x を 32 bit で読む
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    HVec4 weight;    // [n_out, n_in] の束
+    F32 scale;
+    F32 bias;
+    HVec4 x;         // [frames, n_in] の束
+    F32 y;
+    uint frames;
+    uint n_in;
+    uint n_out;
+    uint first;      // 縦の作業グループの最初の番号
+};
+const uint FRAMES = BUNDLE;
+const uint ROWS = BUNDLE;
+const uint RUN = 8; // 32 bit の和へ移すまでの語数
+
+float gelu(float x) { // 誤差関数を使う元の式。erf は Abramowitz-Stegun 7.1.26
+    float a = abs(x) * 0.70710678;
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float tail = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * exp(-a * a);
+    return x > 0.0 ? x - 0.5 * x * tail : 0.5 * x * tail;
+}
+
+void main() {
+    uint r0 = gl_GlobalInvocationID.x * ROWS;
+    uint f0 = (first * gl_WorkGroupSize.y + gl_GlobalInvocationID.y) * FRAMES;
+    if (f0 >= frames) return;
+    uint words = n_in / 4;
+    float acc[FRAMES][ROWS];
+    [[unroll]] for (uint f = 0; f < FRAMES; f++) [[unroll]] for (uint r = 0; r < ROWS; r++) acc[f][r] = 0.0;
+    for (uint k0 = 0; k0 < words; k0 += RUN) {
+        f16vec2 part[FRAMES][ROWS];
+        [[unroll]] for (uint f = 0; f < FRAMES; f++) [[unroll]] for (uint r = 0; r < ROWS; r++) part[f][r] = f16vec2(0.0);
+        [[unroll]] for (uint k = k0; k < k0 + RUN; k++) {
+            f16vec4 xv[FRAMES];
+            [[unroll]] for (uint f = 0; f < FRAMES; f++) xv[f] = FULL_X ? f16vec4(Vec4(x).v[(f0 + f) * words + k]) : x.v[(f0 * words / BUNDLE + k) * BUNDLE + f];
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                f16vec4 w = weight.v[(r0 * words / BUNDLE + k) * BUNDLE + r];
+                [[unroll]] for (uint f = 0; f < FRAMES; f++) part[f][r] = fma(xv[f].zw, w.zw, fma(xv[f].xy, w.xy, part[f][r]));
+            }
+        }
+        [[unroll]] for (uint f = 0; f < FRAMES; f++) [[unroll]] for (uint r = 0; r < ROWS; r++) acc[f][r] += float(part[f][r].x) + float(part[f][r].y);
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float s = SCALE ? scale.v[r0 + r] : 1.0;
+        float b = BIAS ? bias.v[r0 + r] : 0.0;
+        [[unroll]] for (uint f = 0; f < FRAMES; f++) {
+            float v = acc[f][r] * s + b;
+            if (GELU) v = gelu(v);
+            uint at = (f0 + f) * n_out + r0 + r;
+            if (ADD) y.v[at] += v;
+            else if (HALF) F16(y).v[bundled(f0 + f, r0 + r, n_out / 4)] = float16_t(v);
+            else y.v[at] = v;
+        }
+    }
+}

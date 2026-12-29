@@ -1,0 +1,28 @@
+#version 460
+#include "common.glsl"
+// 4点の因果的な畳み込みと SiLU。先頭の n_unit 行(q と k の頭)は長さを 1 にそろえる。
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    F32 mixed;       // [n]
+    F32 weight;      // [4, n]
+    F32 tail;        // [3, n] 直近3回の入力
+    F32 y;           // [n]
+    uint n;
+    uint n_unit;
+};
+shared float part[128 / MIN_SUBGROUP];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float t0 = tail.v[i], t1 = tail.v[n + i], t2 = tail.v[2 * n + i], t3 = mixed.v[i];
+    float s = silu(t0 * weight.v[i] + t1 * weight.v[n + i] + t2 * weight.v[2 * n + i] + t3 * weight.v[3 * n + i]);
+    tail.v[i] = t1;
+    tail.v[n + i] = t2;
+    tail.v[2 * n + i] = t3;
+    float square = subgroupAdd(s * s);
+    if (subgroupElect()) part[gl_SubgroupID] = square;
+    barrier();
+    square = 0.0;
+    for (uint g = 0; g < gl_NumSubgroups; g++) square += part[g];
+    y.v[i] = gl_WorkGroupID.x < n_unit ? s * inversesqrt(square + 1e-6) : s;
+}

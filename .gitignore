@@ -19,3 +19,10 @@ build/
 *.tar
 .env
 .env.*
+.zig-cache/
+zig-out/
+zig-pkg/
+*.npy
+*.f32
+*.part
+*.seg*

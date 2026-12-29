@@ -1,0 +1,23 @@
+#version 460
+#include "common.glsl"
+#include "rope.glsl"
+// いまの位置の k と v を、続きの計算のために残す。
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    F32 raw;         // [q の頭 | k の頭 | v の頭 | ゲート]
+    F32 keys;        // [頭, max_seq, HD]
+    F32 values;
+    Step now;
+    uint n_heads;
+    uint n_kv_heads;
+    uint max_seq;
+    float eps;
+};
+
+void main() {
+    uint j = gl_LocalInvocationIndex;
+    uint h = gl_WorkGroupID.x;
+    uint at = (h * max_seq + now.pos) * HD + j;
+    keys.v[at] = unitRope(raw, now, (n_heads + h) * HD, j, eps);
+    values.v[at] = raw.v[(n_heads + n_kv_heads + h) * HD + j];
+}

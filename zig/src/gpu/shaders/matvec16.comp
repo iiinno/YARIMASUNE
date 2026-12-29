@@ -1,0 +1,36 @@
+#version 460
+#include "common.glsl"
+// y = W x。W は bf16 [n_out, 32 * blocks]。分担の仕方は matvec.comp と同じで、1度に 8 要素ずつ読む。
+layout(constant_id = 0) const uint ROWS = 4;
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    UVec4 weight;
+    Vec4 x;
+    F32 y;
+    uint words;      // n_in / 8
+};
+shared float part[64 / MIN_SUBGROUP][ROWS];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) acc[r] = 0.0;
+    for (uint w = gl_LocalInvocationIndex; w < words; w += 64) {
+        vec4 a = x.v[2 * w], b = x.v[2 * w + 1];
+        vec4 even = vec4(a.xz, b.xz), odd = vec4(a.yw, b.yw);
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            uvec4 c = weight.v[(row0 + r) * words + w];
+            acc[r] += dot(uintBitsToFloat(c << 16), even) + dot(uintBitsToFloat(c & 0xffff0000u), odd);
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        float s = subgroupAdd(acc[r]);
+        if (subgroupElect()) part[gl_SubgroupID][r] = s;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < ROWS) {
+        float s = 0.0;
+        for (uint g = 0; g < gl_NumSubgroups; g++) s += part[g][gl_LocalInvocationIndex];
+        y.v[row0 + gl_LocalInvocationIndex] = s;
+    }
+}

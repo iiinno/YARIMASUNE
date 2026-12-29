@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+#include "rope.glsl"
+// 頭1つの注意。softmax は、最大値が変わるたびにそれまでの和を縮めながら1回の走査で済ませる。
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push {
+    F32 raw;
+    F32 keys;
+    F32 values;
+    Step now;
+    F32 temperature;
+    F32 y;
+    uint n_heads;
+    uint n_kv_heads;
+    uint max_seq;
+    float eps;
+};
+const uint CHUNK = 16;
+shared float part[HD / MIN_SUBGROUP][CHUNK];
+
+void main() {
+    uint j = gl_LocalInvocationIndex;
+    uint h = gl_WorkGroupID.x;
+    uint base = h / (n_heads / n_kv_heads) * max_seq * HD + j;
+    float q = unitRope(raw, now, h * HD, j, eps) * temperature.v[h] * inversesqrt(float(HD));
+    uint len = now.pos + 1;
+    float peak = -1e30, total = 0.0, o = 0.0;
+    for (uint t0 = 0; t0 < len; t0 += CHUNK) {
+        uint n = min(CHUNK, len - t0);
+        for (uint i = 0; i < n; i++) {
+            float s = subgroupAdd(q * keys.v[base + (t0 + i) * HD]);
+            if (subgroupElect()) part[gl_SubgroupID][i] = s;
+        }
+        barrier();
+        for (uint i = 0; i < n; i++) {
+            float s = 0.0;
+            for (uint g = 0; g < gl_NumSubgroups; g++) s += part[g][i];
+            if (s > peak) {
+                float shrink = exp(peak - s);
+                o *= shrink;
+                total *= shrink;
+                peak = s;
+            }
+            float e = exp(s - peak);
+            total += e;
+            o += e * values.v[base + (t0 + i) * HD];
+        }
+        barrier();
+    }
+    float gate = 1.0 / (1.0 + exp(-raw.v[(n_heads + 2 * n_kv_heads) * HD + h]));
+    y.v[h * HD + j] = o * gate / total;
+}

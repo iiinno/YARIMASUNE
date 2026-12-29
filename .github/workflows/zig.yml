@@ -1,0 +1,38 @@
+name: Zig
+
+on:
+  push:
+    paths: ["zig/**", ".github/workflows/zig.yml"]
+  pull_request:
+    paths: ["zig/**", ".github/workflows/zig.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zig
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: zig fmt --check build.zig src
+      - run: zig build test -Dcpu=x86_64_v3
+      - run: zig build --release=fast -Dcpu=x86_64_v3
+      - run: for f in scripts/*.sh; do bash -n "$f"; done
+      - run: python3 -m py_compile scripts/*.py
+      - name: シェーダの確認
+        # SPIR-V は glslc の版で中身が変わるので、コミット済みのものとの一致は確かめない。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc spirv-tools
+          for f in src/gpu/shaders/*.comp; do
+            glslc --target-env=vulkan1.2 -O -o "$RUNNER_TEMP/shader.spv" "$f"
+            spirv-val --target-env vulkan1.2 "${f%.comp}.spv"
+          done

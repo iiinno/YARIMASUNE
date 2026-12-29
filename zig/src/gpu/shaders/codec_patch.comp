@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+#include "half.glsl"
+// [t][2c] -> [2t][c]。入力のチャンネル 2c + j が、出力のフレーム 2t + j へ行く。
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push {
+    F16 x;
+    F16 y;
+    uint channels;   // 出力の幅
+    uint first;
+};
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint t = first + gl_WorkGroupID.y;
+    if (c >= channels) return;
+    [[unroll]] for (uint j = 0; j < 2; j++) y.v[bundled(2 * t + j, c, channels / 4)] = x.v[bundled(t, 2 * c + j, channels / 2)];
+}
