@@ -1,0 +1,20 @@
+---
+// 120×96 の枠に描く CPU チップ。HeroArt とエンジンカードで共用する。
+const pins = [32, 48, 64];
+const bars = [10, 22, 32, 18, 8];
+---
+
+<g class="cpu-art">
+  <path
+    d={pins.map((p) => `M12 ${p}H108M${p + 12} 0V96`).join('')}
+    stroke="var(--sage-strong)"
+    stroke-width="6"
+    stroke-linecap="round"></path>
+  <rect x="22" y="10" width="76" height="76" rx="20" fill="var(--sage)"></rect>
+  <rect x="34" y="22" width="52" height="52" rx="12" fill="var(--surface-card)"></rect>
+  {
+    bars.map((h, i) => (
+      <rect class="beat" style={`--i:${i}`} x={42 + i * 8} y={48 - h / 2} width="4" height={h} rx="2" fill="var(--sage-strong)" />
+    ))
+  }
+</g>

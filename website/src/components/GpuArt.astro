@@ -1,0 +1,24 @@
+---
+// 120×96 の枠に描く GPU ボード。HeroArt とエンジンカードで共用する。
+const fans = [36, 84];
+const blades = [0, 72, 144, 216, 288];
+---
+
+<g class="gpu-art">
+  <rect x="26" y="76" width="60" height="14" rx="4" fill="var(--brown-strong)"></rect>
+  <rect x="0" y="12" width="120" height="68" rx="18" fill="var(--brown)"></rect>
+  {
+    fans.map((cx) => (
+      <g transform={`translate(${cx} 46)`}>
+        <circle r="21" fill="var(--surface-card)" />
+        <g class="fan">
+          <circle r="21" fill="none" />
+          {blades.map((a) => (
+            <path d="M0-4C7-6 9-13 4-17-3-18-6-10 0-4Z" fill="var(--brown)" transform={`rotate(${a})`} />
+          ))}
+        </g>
+        <circle r="4" fill="var(--brown-strong)" />
+      </g>
+    ))
+  }
+</g>

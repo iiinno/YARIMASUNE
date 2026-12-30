@@ -1,0 +1,42 @@
+---
+import CpuArt from './CpuArt.astro';
+import GpuArt from './GpuArt.astro';
+
+const wave = [14, 26, 44, 30, 58, 82, 52, 34, 66, 96, 72, 40, 62, 88, 54, 30, 46, 70, 38, 22, 12];
+const gpuPipe = 'M54 132V300Q54 336 90 336H224Q260 336 260 380';
+const cpuPipe = 'M466 288V300Q466 336 430 336H296Q260 336 260 380';
+---
+
+<svg
+  class="hero-art"
+  viewBox="0 0 520 560"
+  role="img"
+  aria-label="ZONOS3-Small を NVIDIA GPU と CPU・Vulkan GPU の両方で高速に動かし、44.1 kHz の音声波形を生成するイメージ図"
+>
+  <g fill="none" stroke="var(--stone-soft)" stroke-width="20">
+    <path d={gpuPipe}></path>
+    <path d={cpuPipe}></path>
+  </g>
+  <g fill="none" stroke-width="14" stroke-linecap="round">
+    <path class="flow" d={gpuPipe} pathLength="100" stroke="var(--brown)"></path>
+    <path class="flow flow-late" d={cpuPipe} pathLength="100" stroke="var(--sage-strong)"></path>
+  </g>
+
+  <rect width="412" height="136" rx="40" fill="var(--brown-soft)"></rect>
+  <g transform="translate(22 20)"><GpuArt /></g>
+  <text class="art-label"><tspan class="art-name" x="160" y="62">NVIDIA GPU</tspan><tspan x="149" y="98">（PyTorch / Triton）</tspan></text>
+
+  <rect x="108" y="156" width="412" height="136" rx="40" fill="var(--sage-soft)"></rect>
+  <g transform="translate(130 176)"><CpuArt /></g>
+  <text class="art-label"><tspan class="art-name" x="268" y="218">CPU・Vulkan</tspan><tspan x="257" y="254">（Zig / GLSL）</tspan></text>
+
+  <rect y="372" width="520" height="188" rx="48" fill="var(--charcoal)"></rect>
+  <g fill="var(--surface-low)">
+    {
+      wave.map((h, i) => (
+        <rect class="breathe" style={`--i:${i}`} x={45 + i * 21} y={448 - h / 2} width="10" height={h} rx="5" />
+      ))
+    }
+  </g>
+  <text class="art-out" x="260" y="534" text-anchor="middle">44.1 kHz 音声出力</text>
+</svg>

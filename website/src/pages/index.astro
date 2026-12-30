@@ -1,0 +1,262 @@
+---
+import CpuArt from '../components/CpuArt.astro';
+import FeatureArt from '../components/FeatureArt.astro';
+import GpuArt from '../components/GpuArt.astro';
+import HeroArt from '../components/HeroArt.astro';
+import Pipeline from '../components/Pipeline.astro';
+import Layout from '../layouts/Layout.astro';
+
+const base = import.meta.env.BASE_URL;
+const repo = 'https://github.com/iiinno/YARIMASUNE';
+const model = 'https://huggingface.co/Zyphra/ZONOS3-Small';
+
+const metrics = [
+  { value: '12×', label: '実時間比の生成速度', note: 'T4 ×2 で 64 テイク（365.8 秒音声）を 30.17 秒で生成（RTF 0.0825）' },
+  { value: '8.74×', label: 'MoE カーネル高速化', note: 'T4 単体 47 層合計 44.23 ms（ベースライン 386.37 ms 比・120.5 GB/s）' },
+  { value: '68–84 dB', label: 'Zig 版 CPU 復号 SNR', note: '公式 fp32 照合でトークン列 7 文全一致（参考: 公式 bf16 は 27–40 dB）' },
+];
+
+const specs = [
+  ['対象モデル', 'Zyphra/ZONOS3-Small（61B MoE・アクティブ 3.9B・44.1 kHz・Apache-2.0）'],
+  ['Python 版カーネル', '自前 Triton NVFP4 MoE（grouped_experts / sm_75 向け PTX prmt + int8 dp4a）'],
+  ['T4 ×2 パイプライン', '24+24 層分割、1/64 スケーリングによる FP16 残差オーバーフロー解消、2 レーン CUDA Graph'],
+  ['不均一エキスパート剪定', '利用者が計測した router.npz から保持数を自動配分（平均 96 / 144 experts/層など）'],
+  ['Zig 版の精度・照合', 'CPU 復号 SNR 68〜84 dB、GPU 復号 SNR 39〜69 dB、LM ロジット平均 KL 0.0014〜0.0025（8bit）'],
+  ['計測環境', 'T4 ×2（14.56 GiB ×2・sm_75・平均 144 experts/層）、held-out ΔCE −0.00323、途中停止 0/64'],
+];
+
+const features = [
+  { art: 'gpus', title: '無料・コンシューマ GPU 対応', body: '40〜73 GiB の H100 がなくても、15 GB の T4 2 枚や 24 GB の RTX で実用の速度が出ます。' },
+  { art: 'single', title: '依存なしの単一ビルド（Zig 版）', body: 'PyTorch も ONNX Runtime も不要です。専門家以外の重みを 8 bit 化して軽快に動作します。' },
+  { art: 'prune', title: '不均一エキスパート剪定', body: '使用頻度の高い専門家を優先的に残し、VRAM に応じて速度と精度のバランスを調整できます。' },
+  { art: 'codebook', title: 'コードブック別の制御', body: 'Python 版では ZAC-1 の 10 コードブックごとに CFG と温度を細かく設定できます。' },
+  { art: 'cache', title: '声のキャッシュと連続生成', body: 'Zig 版は同じ声の埋め込み計算をキャッシュし、JSONL の連続ジョブで重み読み込みを 1 回で済ませます。' },
+  { art: 'match', title: '公式 fp32 との厳密な照合', body: '付属の検証スクリプトで、トークン列・波形 SNR・ロジット KL を公式実装と比べられます。' },
+] as const;
+
+const setups = [
+  {
+    id: 'python',
+    tab: 'NVIDIA GPU 版（python/）',
+    needs: 'Python 3.10 以上・PyTorch 2.5 以上・Triton 3.2 以上、CUDA GPU（sm_75 以降）が必要です。',
+    commands: ['git clone https://github.com/iiinno/YARIMASUNE.git', 'cd YARIMASUNE/python', 'pip install -e ".[gpu]"', 'yarimasune info'],
+    readme: 'Python 版 README',
+    href: `${repo}/blob/main/python/README.ja.md`,
+  },
+  {
+    id: 'zig',
+    tab: 'CPU・Vulkan 版（zig/）',
+    needs: 'AVX2 と FMA を持つ x86-64 Linux、Zig 0.17.1、ディスク空き容量 44 GB が必要です。',
+    commands: [
+      'git clone https://github.com/iiinno/YARIMASUNE.git',
+      'cd YARIMASUNE/zig',
+      'zig build --release=fast',
+      'scripts/download_weights.sh',
+      'zig-out/bin/yarimasune-zig quantize',
+    ],
+    readme: 'Zig 版 README',
+    href: `${repo}/blob/main/zig/README.ja.md`,
+  },
+];
+---
+
+<Layout
+  title="YARIMASUNE — ZONOS3-Small 高速推論エンジン"
+  description="音声合成モデル ZONOS3-Small（61B MoE / 44.1 kHz）をコンシューマ GPU・無料クラウド GPU・CPU・Vulkan GPU で動かすオープンソース推論エンジンです。"
+>
+  <div class="launch" aria-hidden="true"><img src={`${base}favicon.svg`} width="128" height="128" alt="" /></div>
+
+  <header class="top">
+    <a class="brand" href={base}><img src={`${base}favicon.svg`} width="40" height="40" alt="" />YARIMASUNE</a>
+    <nav>
+      <a href="#engine">速さと仕組み</a>
+      <a href="#engines">2つのエンジン</a>
+      <a href="#install">導入方法</a>
+      <a href={repo}>GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <h1><span>巨大な音声合成を、</span><span>手元の環境で。</span></h1>
+        <div class="lead">
+          <p>H100（VRAM 40〜73 GiB）を前提とする音声合成モデル ZONOS3-Small を、普段使いの PC や無料クラウド GPU で動かすオープンソースの推論エンジンです。</p>
+          <p>NVIDIA GPU 向けの PyTorch / Triton 版と、PyTorch も ONNX Runtime も不要な Zig / GLSL 版の 2 つの独立したエンジンを収録しています。</p>
+        </div>
+        <div class="actions">
+          <a class="btn btn-main" href="#install">導入方法を見る</a>
+          <a class="btn" href={repo}>GitHub</a>
+        </div>
+        <p class="note">Apache License 2.0。モデルと公式実装は Zyphra が公開しています。</p>
+      </div>
+      <HeroArt />
+    </section>
+
+    <section class="band film" id="film">
+      <h2 data-reveal>動いているところ</h2>
+      <video
+        data-reveal
+        controls
+        playsinline
+        preload="none"
+        width="1920"
+        height="1080"
+        poster={`${base}video/poster.jpg`}
+        aria-label="YARIMASUNE 紹介動画"
+      >
+        <source src={`${base}video/yarimasune-promo.mp4`} type="video/mp4" />
+      </video>
+      <p class="note">2 つの推論エンジンの仕組みと実測ベンチマークをまとめた紹介動画です（24秒）。</p>
+    </section>
+
+    <section class="band" id="engine">
+      <div class="head" data-reveal>
+        <h2>公式実装との違いは、軽さと実装</h2>
+        <p>61B MoE（アクティブ 3.9B）の音声合成を、自前の量子化カーネルとパイプライン設計で手元の環境へ収めました。</p>
+      </div>
+      <div data-reveal><Pipeline /></div>
+      <ul class="metrics">
+        {
+          metrics.map((m) => (
+            <li data-reveal>
+              <strong>{m.value}</strong>
+              <h3>{m.label}</h3>
+              <p>{m.note}</p>
+            </li>
+          ))
+        }
+      </ul>
+      <details>
+        <summary>
+          <span>詳しい技術仕様と計測条件を見る</span>
+          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+        </summary>
+        <div class="specs">
+          <table>
+            <tbody>
+              {specs.map(([name, value]) => <tr><th scope="row">{name}</th><td>{value}</td></tr>)}
+            </tbody>
+          </table>
+          <a class="link" href={model}>ZONOS3-Small（Hugging Face）</a>
+        </div>
+      </details>
+    </section>
+
+    <section class="band engines" id="engines">
+      <div class="head" data-reveal>
+        <h2>環境に合わせて選べる 2 つのエンジン</h2>
+        <p>Python 版と Zig 版は完全に独立しています。手元のハードウェアに合わせて選べます。</p>
+      </div>
+      <div class="choices">
+        <article class="choice choice-gpu" data-reveal>
+          <div class="choice-top">
+            <svg viewBox="0 0 120 96" width="120" height="96" aria-hidden="true"><GpuArt /></svg>
+            <p class="badge">PyTorch · Triton</p>
+          </div>
+          <h3>NVIDIA GPU 版（python/）</h3>
+          <p>Tesla T4 ×2（15 GB）、L4（22 GB）、RTX 24 GB、A100 で動きます。Turing（sm_75）から Hopper（sm_90）まで外部カーネル依存なしで対応します。</p>
+          <p class="needs">Python 3.10+ · PyTorch 2.5+ · Triton 3.2+ · CUDA GPU</p>
+        </article>
+        <article class="choice choice-cpu" data-reveal>
+          <div class="choice-top">
+            <svg viewBox="0 0 120 96" width="120" height="96" aria-hidden="true"><CpuArt /></svg>
+            <p class="badge">Zig · GLSL</p>
+          </div>
+          <h3>CPU・Vulkan 版（zig/）</h3>
+          <p>NVIDIA GPU がない環境向けです。AVX2 / FMA を持つ x86-64 Linux の CPU で動き、Vulkan 1.2 の GPU（内蔵 GPU を含む）があれば自動で活用します。</p>
+          <p class="needs">x86-64 Linux（AVX2 + FMA）· Zig 0.17.1 · 空き容量 44 GB</p>
+        </article>
+      </div>
+      <ul class="features">
+        {
+          features.map((f) => (
+            <li data-reveal>
+              <FeatureArt kind={f.art} />
+              <h3>{f.title}</h3>
+              <p>{f.body}</p>
+            </li>
+          ))
+        }
+      </ul>
+    </section>
+
+    <section class="band install" id="install">
+      <div class="head" data-reveal>
+        <h2 id="install-title">導入方法</h2>
+        <p>リポジトリをクローンし、使うエンジンのフォルダでセットアップします。</p>
+      </div>
+      <div class="setup" role="radiogroup" aria-labelledby="install-title">
+        {setups.map((s, i) => <input class="tab-input" type="radio" name="setup" id={`tab-${s.id}`} checked={i === 0} />)}
+        <div class="tabs">
+          {setups.map((s) => <label for={`tab-${s.id}`} id={`label-${s.id}`}>{s.tab}</label>)}
+        </div>
+        {
+          setups.map((s) => (
+            <div class={`panel panel-${s.id}`}>
+              <p>{s.needs}</p>
+              <div class="code">
+                <pre tabindex="0" role="region" aria-labelledby={`label-${s.id}`}><code>{s.commands.join('\n')}</code></pre>
+                <button class="copy" type="button" aria-label="コピー" data-done="コピーしました" hidden>
+                  <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                    <path class="copy-idle" d="M9 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM15 5.500V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 1.500 1.900" />
+                    <path class="copy-done" d="m5 12.500 4.500 4.500L19 7.500" />
+                  </svg>
+                </button>
+              </div>
+              <a class="link" href={s.href}>{s.readme}</a>
+            </div>
+          ))
+        }
+      </div>
+      <p class="more">
+        <a href={`${repo}/blob/main/README.md`}>English README</a>
+        <a href={repo}>GitHub リポジトリ</a>
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    <p>YARIMASUNE · Apache License 2.0</p>
+    <p class="foot-links"><a href={repo}>GitHub</a><a href={model}>Zyphra/ZONOS3-Small</a></p>
+  </footer>
+</Layout>
+
+<script>
+  document.querySelector('.launch')?.addEventListener('animationend', (e) => {
+    if (e.target === e.currentTarget) document.documentElement.classList.remove('launching');
+  });
+
+  if (document.documentElement.classList.contains('reveal')) {
+    const seen = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add('shown');
+          seen.unobserve(entry.target);
+        }
+      },
+      { rootMargin: '0px 0px -8% 0px' },
+    );
+    document.querySelectorAll('[data-reveal]').forEach((el) => seen.observe(el));
+  }
+
+  // クリップボードは HTTPS か localhost でしか使えない。使えない環境ではボタンを出さない。
+  if (navigator.clipboard) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.copy')) {
+      const idle = button.getAttribute('aria-label')!;
+      let timer = 0;
+      button.hidden = false;
+      button.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(button.parentElement!.querySelector('code')!.textContent!);
+        button.classList.add('done');
+        button.setAttribute('aria-label', button.dataset.done!);
+        clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          button.classList.remove('done');
+          button.setAttribute('aria-label', idle);
+        }, 2000);
+      });
+    }
+  }
+</script>

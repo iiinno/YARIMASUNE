@@ -1,0 +1,57 @@
+---
+// 256 専門家のうち 8 個が点く位置。
+const lit = new Set([19, 45, 74, 102, 137, 168, 206, 235]);
+const experts = Array.from({ length: 256 }, (_, i) => ({ x: 4 + (i % 16) * 5.6, y: 4 + Math.floor(i / 16) * 5.6, on: lit.has(i) }));
+const cells = ['c', 's', 'c', 'm', 'm', 'c', 's', 'c', 's', 'm', 'c', 's', 'c', 's', 'm', 'c'];
+const tone: Record<string, string> = { c: 'var(--brown-light)', m: 'var(--stone)', s: 'var(--sage)' };
+const wave = [12, 28, 46, 64, 40, 24, 52, 78, 58, 34, 48, 66, 36, 20, 10];
+---
+
+<div
+  class="pipeline"
+  role="img"
+  aria-label="テキストと声から 47 層の MoE（256 専門家のうち 8 個を選択）を NVFP4 / 8bit 推論し、44.1 kHz の音声波形を生成する流れの図"
+>
+  <i class="frame"></i>
+  <div class="node" style="--n:0">
+    <svg viewBox="0 0 120 92" aria-hidden="true">
+      <path d="M22 4h56a16 16 0 0 1 16 16v30a16 16 0 0 1-16 16H46L28 82V66h-6A16 16 0 0 1 6 50V20A16 16 0 0 1 22 4Z" fill="var(--surface-card)"></path>
+      <path d="M24 26h50M24 42h32" stroke="var(--brown)" stroke-width="7" stroke-linecap="round"></path>
+      <rect x="84" y="34" width="22" height="36" rx="11" fill="var(--brown)"></rect>
+      <path d="M76 56a19 19 0 0 0 38 0M95 75v11" fill="none" stroke="var(--brown)" stroke-width="5" stroke-linecap="round"></path>
+    </svg>
+    <span>テキスト・声データ</span>
+  </div>
+  <div class="node" style="--n:1">
+    <svg viewBox="0 0 120 92" aria-hidden="true">
+      <g transform="translate(14)">
+        {experts.map((e) => <circle cx={e.x} cy={e.y} r={e.on ? 4.4 : 1.7} fill={e.on ? 'var(--brown)' : 'var(--stone)'} />)}
+      </g>
+    </svg>
+    <span>47 層 MoE ルーター</span>
+  </div>
+  <div class="node node-core" style="--n:2">
+    <svg viewBox="0 0 120 92" aria-hidden="true">
+      {cells.map((c, i) => <rect x={15 + (i % 4) * 23} y={1 + Math.floor(i / 4) * 23} width="20" height="20" rx="6" fill={tone[c]} />)}
+    </svg>
+    <span>自前カーネル演算</span>
+  </div>
+  <div class="node" style="--n:3">
+    <svg viewBox="0 0 120 92" aria-hidden="true">
+      <rect x="4" y="14" width="66" height="44" rx="14" fill="var(--brown)"></rect>
+      <circle cx="28" cy="36" r="12" fill="var(--surface-card)"></circle>
+      <circle cx="28" cy="36" r="4" fill="var(--brown)"></circle>
+      <path d="M50 28v16" stroke="var(--surface-card)" stroke-width="5" stroke-linecap="round"></path>
+      <path d="M52 54h64M52 72h64M74 36v54M94 36v54" stroke="var(--sage-strong)" stroke-width="5" stroke-linecap="round"></path>
+      <rect x="60" y="40" width="48" height="46" rx="14" fill="var(--sage-strong)" stroke="var(--surface-high)" stroke-width="4"></rect>
+      <path d="M75 58v10M84 52v22M93 58v10" stroke="var(--surface-card)" stroke-width="5" stroke-linecap="round"></path>
+    </svg>
+    <span>GPU / CPU 復号</span>
+  </div>
+  <div class="node node-out" style="--n:4">
+    <svg viewBox="0 0 120 92" aria-hidden="true">
+      {wave.map((h, i) => <rect class="breathe" style={`--i:${i}`} x={2 + i * 8} y={46 - h / 2} width="4.500" height={h} rx="2.250" fill="var(--surface-card)" />)}
+    </svg>
+    <span>44.1 kHz WAV 出力</span>
+  </div>
+</div>
