@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">YARIMASUNE</title>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="#2E2430"/>
+  <path fill="#E09A60" d="M8 8H20V20A12 12 0 0 0 24 28.94V42.63A24 24 0 0 1 8 20Z"/>
+  <path fill="#82A097" d="M56 8H44V20A12 12 0 0 1 40 28.94V42.63A24 24 0 0 0 56 20Z"/>
+  <path fill="#FAF6F2" d="M28 31.31A12 12 0 0 0 36 31.31V56H28Z"/>
+</svg>
